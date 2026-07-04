@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Flappy Clash - Fixed!</title>
+<style>
+  body {
+    background: #0f2027;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    font-family: 'Trebuchet MS', sans-serif;
+    color: #fff;
+  }
+  h1 { color: #ffd700; margin-top: 20px; letter-spacing: 1px; }
+  canvas {
+    background: linear-gradient(#4ec0e8, #a8e6cf);
+    border: 4px solid #ffd700;
+    border-radius: 6px;
+    margin-top: 10px;
+    cursor: pointer;
+  }
+  #info {
+    margin-top: 10px;
+    font-size: 20px;
+  }
+  #status {
+    margin-top: 8px;
+    font-size: 22px;
+    color: #ffd700;
+    height: 26px;
+  }
+  #restartBtn {
+    margin-top: 8px;
+    padding: 8px 20px;
+    font-size: 16px;
+    background: #ffd700;
+    border: none;
+    border-radius: 6px;
+    cursor: pointer;
+    display: none;
+  }
+  #hint {
+    margin-top: 6px;
+    font-size: 14px;
+    color: #ccc;
+  }
+</style>
+</head>
+<body>
+
+<h1>🐦 FLAPPY CLASH 🐦 (all bugs fixed!)</h1>
+<canvas id="gameCanvas" width="400" height="500"></canvas>
+<div id="info">Score: <span id="score">0</span></div>
+<div id="hint">Click canvas or press Space to flap</div>
+<div id="status"></div>
+<button id="restartBtn">Restart</button>
+
+<script>
+// =====================================================
+//  ACM CHALLENGE - FLAPPY CLASH (FIXED VERSION)
+//
+//  Fixes applied:
+//  1. flap() now SETS velocity to FLAP_STRENGTH (was adding gravity)
+//  2. Score triggers when bird clears the pipe's RIGHT edge
+//  3. Pipe collision actually calls endGame()
+//  4. Game loop only reschedules while running (no dead
+//     cancelAnimationFrame / ghost extra frame)
+//  5. Delta-time physics: same speed on 60Hz, 120Hz, 144Hz displays
+//  6. Circle-vs-rect collision (no unfair corner-graze deaths)
+//  7. Bird clamped to the floor on death (no sinking below canvas)
+//  8. Restart resets state in place instead of location.reload()
+// =====================================================
+
+const canvas = document.getElementById("gameCanvas");
+const ctx = canvas.getContext("2d");
+const scoreEl = document.getElementById("score");
+const statusEl = document.getElementById("status");
+const restartBtn = document.getElementById("restartBtn");
+
+// --- Tuning (all values expressed per 60fps frame, converted via dt) ---
+const GRAVITY = 0.5;          // per frame @60fps
+const FLAP_STRENGTH = -8;     // instant velocity on flap
+const PIPE_WIDTH = 50;
+const PIPE_GAP = 130;
+const PIPE_SPEED = 2.5;       // px per frame @60fps
+const PIPE_SPAWN_INTERVAL = 90; // frames @60fps
+const BASE_FPS = 60;
+
+// --- State ---
+let bird, pipes, score, gameRunning, animationId;
+let spawnTimer;               // in "60fps frames"
+let lastTime;                 // for delta-time
+
+function resetGame() {
+  bird = { x: 80, y: 250, radius: 14, velocity: 0 };
+  pipes = [];
+  score = 0;
+  spawnTimer = 0;
+  lastTime = null;
+  gameRunning = true;
+  scoreEl.textContent = "0";
+  statusEl.textContent = "";
+  restartBtn.style.display = "none";
+  animationId = requestAnimationFrame(gameLoop);
+}
+
+// --- Input ---
+// FIX #1: flap SETS the velocity upward instead of adding gravity
+function flap() {
+  if (!gameRunning) return;
+  bird.velocity = FLAP_STRENGTH;
+}
+
+canvas.addEventListener("click", flap);
+document.addEventListener("keydown", (e) => {
+  if (e.code === "Space") {
+    e.preventDefault();
+    flap();
+  }
+});
+
+// --- Pipes ---
+function spawnPipe() {
+  const minTop = 50;
+  const maxTop = canvas.height - PIPE_GAP - 50;
+  const topHeight = Math.random() * (maxTop - minTop) + minTop;
+  pipes.push({
+    x: canvas.width,
+    topHeight: topHeight,
+    passed: false
+  });
+}
+
+// FIX #6: proper circle-vs-rectangle collision.
+// Clamp the circle's center to the rect, then compare the distance
+// to the radius — so corner grazes that visually miss don't kill you.
+function circleHitsRect(cx, cy, r, rx, ry, rw, rh) {
+  const closestX = Math.max(rx, Math.min(cx, rx + rw));
+  const closestY = Math.max(ry, Math.min(cy, ry + rh));
+  const dx = cx - closestX;
+  const dy = cy - closestY;
+  return dx * dx + dy * dy < r * r;
+}
+
+// --- Update (dt = elapsed time in units of 60fps frames) ---
+function updateBird(dt) {
+  // FIX #5: scale physics by dt so speed is identical on any refresh rate
+  bird.velocity += GRAVITY * dt;
+  bird.y += bird.velocity * dt;
+
+  // Ceiling collision
+  if (bird.y - bird.radius < 0) {
+    bird.y = bird.radius;
+    bird.velocity = 0;
+  }
+
+  // Floor collision
+  if (bird.y + bird.radius > canvas.height) {
+    // FIX #7: clamp so the bird doesn't render sunk below the floor
+    bird.y = canvas.height - bird.radius;
+    endGame();
+  }
+}
+
+function updatePipes(dt) {
+  spawnTimer += dt;
+  if (spawnTimer >= PIPE_SPAWN_INTERVAL) {
+    spawnTimer -= PIPE_SPAWN_INTERVAL;
+    spawnPipe();
+  }
+
+  for (let pipe of pipes) {
+    pipe.x -= PIPE_SPEED * dt;
+
+    // FIX #2: score only once the pipe's RIGHT edge is behind the bird
+    if (!pipe.passed && pipe.x + PIPE_WIDTH < bird.x) {
+      pipe.passed = true;
+      score++;
+      scoreEl.textContent = score;
+    }
+
+    // FIX #3 + #6: real collision that actually ends the game
+    const hitTop = circleHitsRect(
+      bird.x, bird.y, bird.radius,
+      pipe.x, 0, PIPE_WIDTH, pipe.topHeight
+    );
+    const hitBottom = circleHitsRect(
+      bird.x, bird.y, bird.radius,
+      pipe.x, pipe.topHeight + PIPE_GAP,
+      PIPE_WIDTH, canvas.height - (pipe.topHeight + PIPE_GAP)
+    );
+
+    if (hitTop || hitBottom) {
+      endGame();
+      return; // stop processing pipes this frame
+    }
+  }
+
+  // Remove off-screen pipes
+  pipes = pipes.filter(p => p.x + PIPE_WIDTH > 0);
+}
+
+// --- Draw ---
+function drawBird() {
+  ctx.beginPath();
+  ctx.arc(bird.x, bird.y, bird.radius, 0, Math.PI * 2);
+  ctx.fillStyle = "#ffd700";
+  ctx.fill();
+  ctx.strokeStyle = "#333";
+  ctx.stroke();
+  ctx.closePath();
+}
+
+function drawPipes() {
+  ctx.fillStyle = "#2d5028";
+  for (let pipe of pipes) {
+    // Top pipe
+    ctx.fillRect(pipe.x, 0, PIPE_WIDTH, pipe.topHeight);
+    // Bottom pipe
+    ctx.fillRect(
+      pipe.x,
+      pipe.topHeight + PIPE_GAP,
+      PIPE_WIDTH,
+      canvas.height - (pipe.topHeight + PIPE_GAP)
+    );
+  }
+}
+
+// --- End / Loop ---
+function endGame() {
+  if (!gameRunning) return; // guard against double-fire (floor + pipe)
+  gameRunning = false;
+  statusEl.textContent = `💀 GAME OVER — Score: ${score} 💀`;
+  restartBtn.style.display = "inline-block";
+}
+
+function gameLoop(timestamp) {
+  // FIX #5: compute dt in units of "60fps frames", capped so a
+  // background-tab pause doesn't teleport the bird on return
+  if (lastTime === null) lastTime = timestamp;
+  let dt = (timestamp - lastTime) / (1000 / BASE_FPS);
+  lastTime = timestamp;
+  dt = Math.min(dt, 3); // cap at 3 frames worth
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  updateBird(dt);
+  if (gameRunning) updatePipes(dt);
+
+  drawPipes();
+  drawBird();
+
+  // FIX #4: only reschedule while running — no dead cancelAnimationFrame,
+  // no ghost extra frame after game over
+  if (gameRunning) {
+    animationId = requestAnimationFrame(gameLoop);
+  }
+}
+
+// FIX #8: restart in place instead of reloading the whole page
+restartBtn.addEventListener("click", resetGame);
+
+resetGame();
+</script>
+</body>
+</html>
